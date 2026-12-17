@@ -76,6 +76,54 @@ DURATION_MODE_CHOICES = [
 SCOPED_TAGS = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful")
 TEXT_ELEM_ID = "irodori-text"
 
+# --- udon fork: reference speakers kept in local folders -------------------
+# One folder per person under "Reference audio" next to this file, holding the
+# reference clips for that person. Selecting a person in the page uses every
+# audio file in the folder, in file-name order, as the reference audio.
+REFERENCE_AUDIO_DIR = Path(__file__).resolve().parent / "Reference audio"
+REFERENCE_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac"}
+MANUAL_REFERENCE = ""
+
+
+def reference_speaker_names(directory: Path = REFERENCE_AUDIO_DIR) -> list[str]:
+    """The person folders under ``directory`` that hold at least one audio file."""
+    if not directory.is_dir():
+        return []
+    return sorted(
+        child.name
+        for child in directory.iterdir()
+        if child.is_dir() and reference_speaker_files(child.name, directory, missing_ok=True)
+    )
+
+
+def reference_speaker_files(
+    name: str, directory: Path = REFERENCE_AUDIO_DIR, *, missing_ok: bool = False
+) -> list[str]:
+    """The audio files of the person folder ``name``, in file-name order."""
+    folder = (directory / str(name)).resolve()
+    if folder.parent != directory.resolve() or not folder.is_dir():
+        if missing_ok:
+            return []
+        raise ValueError(f"Reference speaker folder not found: {directory / str(name)}")
+    files = sorted(
+        (child for child in folder.iterdir()
+         if child.is_file() and child.suffix.lower() in REFERENCE_AUDIO_EXTENSIONS),
+        key=lambda child: child.name.lower(),
+    )
+    if not files and not missing_ok:
+        raise ValueError(f"No audio files in reference speaker folder: {folder}")
+    return [str(child) for child in files]
+
+
+def reference_speaker_choices(
+    directory: Path = REFERENCE_AUDIO_DIR,
+) -> list[tuple[str, str]]:
+    """Dropdown choices: manual upload first, then one entry per person folder."""
+    return [("(manual upload)", MANUAL_REFERENCE)] + [
+        (name, name) for name in reference_speaker_names(directory)
+    ]
+
+
 KEY_DEFAULTS = {f.name: f.default for f in fields(RuntimeKey) if f.default is not MISSING}
 REQUEST_DEFAULTS = {f.name: f.default for f in fields(SamplingRequest) if f.default is not MISSING}
 
@@ -223,7 +271,13 @@ def _speaker_fields(values: Values) -> dict[str, Any]:
         return {"voice_caption": _blank_to_none(values["voice_caption"])}
     if source == SPEAKER_REFERENCE:
         settings = {name: _setting(values, name) for name in REFERENCE_FIELDS}
-        return {"ref_wavs": _uploaded_paths(values["ref_wavs"]) or None, **settings}
+        speaker = str(values.get("ref_speaker") or MANUAL_REFERENCE)
+        paths = (
+            reference_speaker_files(speaker)
+            if speaker != MANUAL_REFERENCE
+            else _uploaded_paths(values["ref_wavs"])
+        )
+        return {"ref_wavs": paths or None, **settings}
     if source == SPEAKER_EMBEDDING:
         paths = _uploaded_paths(values["ref_embed"])
         return {"ref_embed": paths[0] if paths else None}
@@ -751,20 +805,38 @@ def _precision_choices(device: str):
     return gr.update(choices=choices, value=choices[0])
 
 
-def _build_text_section(c: dict[str, Any]) -> None:
+def _build_text_section(c: dict[str, Any], w: dict[str, Any]) -> None:
     c["text"] = gr.Textbox(label="Text", lines=5, elem_id=TEXT_ELEM_ID)
     _build_tag_helper(c["text"])
+    # udon fork: Generate sits right under the text box, so generating after
+    # typing needs no scrolling to the bottom of the page.
+    w["generate_button"] = gr.Button("Generate", variant="primary")
 
 
 def _build_condition_section(c: dict[str, Any], w: dict[str, Any]) -> None:
-    shown = speaker_panel_visibility(SPEAKER_NONE, UNLOADED_TRAITS)
+    # udon fork: when person folders exist, the first one starts selected as
+    # the reference speaker, so the page is ready to generate as it opens.
+    speakers = reference_speaker_names()
+    initial_speaker = speakers[0] if speakers else MANUAL_REFERENCE
+    initial_source = SPEAKER_REFERENCE if speakers else SPEAKER_NONE
+    shown = speaker_panel_visibility(initial_source, UNLOADED_TRAITS)
     with gr.Row():
         with gr.Column():
+            with gr.Row():
+                c["ref_speaker"] = gr.Dropdown(
+                    label="Reference speaker (folder)",
+                    info="Person folders under the \"Reference audio\" folder. "
+                    "Selecting one uses its audio files as the reference audio.",
+                    choices=reference_speaker_choices(),
+                    value=initial_speaker,
+                    scale=4,
+                )
+                w["ref_speaker_refresh"] = gr.Button("Refresh", scale=1, min_width=80)
             c["speaker_source"] = gr.Radio(
                 label="Speaker",
                 info="The voice comes from one source. None lets the model pick a voice.",
                 choices=SPEAKER_SOURCE_CHOICES,
-                value=SPEAKER_NONE,
+                value=initial_source,
             )
             c["voice_caption"] = gr.Textbox(
                 label="Voice caption",
@@ -784,6 +856,7 @@ def _build_condition_section(c: dict[str, Any], w: dict[str, Any]) -> None:
                     file_count="multiple",
                     file_types=["audio"],
                     allow_reordering=True,
+                    value=reference_speaker_files(initial_speaker) if speakers else None,
                 )
             c["ref_embed"] = gr.File(
                 label="Speaker Inversion embedding (.speaker.safetensors)",
@@ -1021,7 +1094,6 @@ def _build_advanced_section(c: dict[str, Any], w: dict[str, Any]) -> None:
 
 
 def _build_output_section(w: dict[str, Any]) -> list[gr.Audio]:
-    w["generate_button"] = gr.Button("Generate", variant="primary")
     audios: list[gr.Audio] = []
     for first in range(0, MAX_CANDIDATES, AUDIO_COLUMNS):
         with gr.Row():
@@ -1116,7 +1188,7 @@ def build_ui(
         # Traits of the checkpoint this browser session last loaded.
         traits_state = gr.State(UNLOADED_TRAITS)
         _build_model_section(c, w, checkpoint=checkpoint)
-        _build_text_section(c)
+        _build_text_section(c, w)
         _build_condition_section(c, w)
         _build_length_section(c)
         _build_advanced_section(c, w)
@@ -1188,6 +1260,45 @@ def build_ui(
             outputs=[widgets[name] for name in SPEAKER_PANELS],
             api_visibility="private",
         )
+
+        # udon fork: picking a person folder switches the speaker source to
+        # Reference audio and fills the upload box with the folder's files.
+        @_readable_errors
+        def on_ref_speaker(name: str, traits: CheckpointTraits):
+            shown = speaker_panel_visibility(SPEAKER_REFERENCE, traits)
+            files = reference_speaker_files(name) if name else None
+            return [
+                SPEAKER_REFERENCE,
+                files,
+                *[gr.update(visible=shown[panel]) for panel in SPEAKER_PANELS],
+            ]
+
+        speaker_outputs = [
+            c["speaker_source"],
+            c["ref_wavs"],
+            *(widgets[name] for name in SPEAKER_PANELS),
+        ]
+        c["ref_speaker"].change(
+            on_ref_speaker,
+            inputs=[c["ref_speaker"], traits_state],
+            outputs=speaker_outputs,
+            api_visibility="private",
+        )
+
+        @_readable_errors
+        def on_ref_speaker_refresh(current: str, traits: CheckpointTraits):
+            names = reference_speaker_names()
+            value = current if current in names else (names[0] if names else MANUAL_REFERENCE)
+            return [gr.update(choices=reference_speaker_choices(), value=value)] + on_ref_speaker(
+                value, traits
+            )
+
+        w["ref_speaker_refresh"].click(
+            on_ref_speaker_refresh,
+            inputs=[c["ref_speaker"], traits_state],
+            outputs=[c["ref_speaker"], *speaker_outputs],
+            api_visibility="private",
+        )
     return demo, c
 
 
@@ -1221,7 +1332,10 @@ def launch_options(args: argparse.Namespace) -> dict[str, Any]:
         "debug": bool(args.debug),
         "css": TAG_HELPER_CSS,
         "head": tag_autocomplete_head(load_tag_suggestions()),
-        "allowed_paths": [str(Path(args.output_dir).expanduser().resolve())],
+        "allowed_paths": [
+            str(Path(args.output_dir).expanduser().resolve()),
+            str(REFERENCE_AUDIO_DIR),
+        ],
     }
 
 

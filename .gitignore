@@ -216,5 +216,10 @@ __marimo__/
 .streamlit/secrets.toml
 
 gradio_outputs/
+# udon fork: local reference voice clips, never committed
+Reference audio/
+start_irodori.bat
+setup_udon_fork.bat
+update_from_upstream.bat
 outputs/
 data/

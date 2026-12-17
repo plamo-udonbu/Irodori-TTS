@@ -83,7 +83,14 @@ class GradioAppTests(unittest.TestCase):
         self.assertEqual(self.defaults["checkpoint_source"], "owner/model")
 
     def test_untouched_page_asks_for_the_dataclass_defaults(self):
-        self.assertEqual(build_request(self.values(text="hi")), SamplingRequest(text="hi"))
+        # udon fork: with person folders present, the first one starts selected
+        # as the reference speaker; without them the page is untouched upstream.
+        speaker = self.defaults["ref_speaker"]
+        expected = SamplingRequest(
+            text="hi",
+            ref_wavs=gradio_app.reference_speaker_files(speaker) if speaker else None,
+        )
+        self.assertEqual(build_request(self.values(text="hi")), expected)
         device = default_runtime_device()
         self.assertEqual(
             build_runtime_key(self.defaults, checkpoint_path="model.safetensors"),
@@ -512,3 +519,43 @@ class GradioAppTests(unittest.TestCase):
 
         with self.assertRaisesRegex(gr.Error, "split_rare_tokens is only available"):
             load()
+
+
+class ReferenceSpeakerTests(unittest.TestCase):
+    """udon fork: person folders under "Reference audio"."""
+
+    def make_tree(self, root: Path) -> Path:
+        base = root / "Reference audio"
+        (base / "人物B").mkdir(parents=True)
+        (base / "人物B" / "b.wav").write_bytes(b"")
+        (base / "人物A").mkdir()
+        (base / "人物A" / "2.wav").write_bytes(b"")
+        (base / "人物A" / "1.mp3").write_bytes(b"")
+        (base / "人物A" / "note.txt").write_bytes(b"")
+        (base / "空").mkdir()
+        return base
+
+    def test_names_skip_folders_without_audio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.make_tree(Path(tmp))
+            self.assertEqual(gradio_app.reference_speaker_names(base), ["人物A", "人物B"])
+            self.assertEqual(
+                gradio_app.reference_speaker_choices(base),
+                [("(manual upload)", ""), ("人物A", "人物A"), ("人物B", "人物B")],
+            )
+
+    def test_files_are_audio_only_in_name_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.make_tree(Path(tmp))
+            files = gradio_app.reference_speaker_files("人物A", base)
+            self.assertEqual([Path(f).name for f in files], ["1.mp3", "2.wav"])
+
+    def test_missing_or_escaping_folder_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self.make_tree(Path(tmp))
+            with self.assertRaises(ValueError):
+                gradio_app.reference_speaker_files("人物Z", base)
+            with self.assertRaises(ValueError):
+                gradio_app.reference_speaker_files("../人物A", base)
+            with self.assertRaises(ValueError):
+                gradio_app.reference_speaker_files("空", base)
